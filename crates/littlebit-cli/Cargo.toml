@@ -1,0 +1,24 @@
+[package]
+name = "littlebit-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "llama.cpp-style CLI: run / bench / ppl / convert / info + zero-dependency HF tokenizer.json (byte-level BPE) (Phase 4)"
+
+[lib]
+name = "littlebit_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "littlebit"
+path = "src/main.rs"
+
+[dependencies]
+littlebit-core = { path = "../littlebit-core" }
+littlebit-kernels = { path = "../littlebit-kernels" }
+littlebit-format = { path = "../littlebit-format" }
+littlebit-models = { path = "../littlebit-models" }
+
+[dev-dependencies]

@@ -5,7 +5,7 @@
 //! * **Tier 1 — oracle** ([`scalar`]): plain-FP32 scalar `binary_gemv` /
 //!   `binary_gemm` that unpack every bit one by one. Bit-exact reference for
 //!   unit testing; never used in the hot path.
-//! * **Tier 2 — fast decode** ([`lut`], [`portable`], [`avx2`], [`neon`]):
+//! * **Tier 2 — fast decode** ([`lut`], [`portable`], [`avx2`], `neon`):
 //!   T-MAC-style LUT-4 kernels. Activations are grouped into 4-element
 //!   chunks; a 16-entry signed-sum table is built once per input vector
 //!   ([`lut::build_lut4_f32`] / [`lut::build_lut4_i8`]); every 4-bit weight

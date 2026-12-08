@@ -19,8 +19,8 @@
 //! ```
 //!
 //! * **Zero-copy**: [`reader::LbitFile::open`] maps the file once and hands
-//!   out [`BitMatrixView`] / [`ScaleVecView`] / [`LutOrderMatrixView`]
-//!   borrows and full [`LittleBitLayerView`] layers assembled straight from
+//!   out `BitMatrixView` / `ScaleVecView` / `LutOrderMatrixView`
+//!   borrows and full `LittleBitLayerView` layers assembled straight from
 //!   the pages — no weight bytes are duplicated. Scales are stored as **F16**
 //!   to match the paper's bpp budget.
 //! * **LittleBit naming**: per projection prefix and path `p` the file holds

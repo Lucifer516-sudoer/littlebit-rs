@@ -12,7 +12,7 @@
 //!   `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
 //!   implemented as a hand-rolled scanner over Unicode scalars (std's
 //!   `is_alphabetic` / `is_numeric` for `\p{L}` / `\p{N}`; see the caveat
-//!   in [`pretokenize`]), then the GPT-2 `bytes_to_unicode` byte codec.
+//!   in `pretokenize`), then the GPT-2 `bytes_to_unicode` byte codec.
 //! * `added_tokens` — BOS / EOS / EOT-style specials extracted from the
 //!   input before BPE and re-emitted as their own ids.
 //! * `post_processor` = `TemplateProcessing` (Llama-3 prepends

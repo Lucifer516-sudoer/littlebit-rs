@@ -80,7 +80,7 @@ pub struct SfTensor {
     pub shape: Vec<u64>,
     pub begin: u64,
     pub end: u64,
-    /// Index of the backing shard in [`Safetensors::shards`].
+    /// Index of the backing shard in `Safetensors::shards`.
     pub shard: usize,
 }
 

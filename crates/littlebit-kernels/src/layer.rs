@@ -10,7 +10,7 @@
 //! ```
 //!
 //! Layers are executed through borrowed views so the exact same code path
-//! runs for owned layers ([`LittleBitLayer::view`]) and for layers loaded
+//! runs for owned layers ([`littlebit_core::layer::LittleBitLayer::view`]) and for layers loaded
 //! zero-copy from a memory-mapped `.lbit` file — weights are never
 //! duplicated. Per-path latent ranks may differ (e.g. `r_pri ≠ r_res`);
 //! the scratch `z` buffer is sized to the largest `r_padded`.

@@ -1,0 +1,23 @@
+# Rust build artifacts
+target/
+
+# Model files & checkpoints
+*.lbit
+*.safetensors
+*.tar.gz
+*.gguf
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Oracle / scratch outputs
+scripts/out/
+*.logits.txt

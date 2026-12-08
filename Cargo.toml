@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/littlebit-core",
+    "crates/littlebit-kernels",
+    "crates/littlebit-format",
+    "crates/littlebit-models",
+    "crates/littlebit-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+authors = ["littlebit-rs contributors"]
+
+[workspace.dependencies]
+littlebit-core = { path = "crates/littlebit-core" }
+littlebit-kernels = { path = "crates/littlebit-kernels" }
+littlebit-format = { path = "crates/littlebit-format" }
+littlebit-models = { path = "crates/littlebit-models" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both SIMD families run in CI: ubuntu (x86_64 AVX2) and
+        # macos (aarch64 NEON) — the two tiered-LUT backends.
+        include:
+          - os: ubuntu-latest
+            backend: avx2
+          - os: macos-latest
+            backend: neon
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Build (release, all features)
+        run: cargo build --release --workspace --all-features
+
+      - name: Test (all features)
+        run: cargo test --workspace --all-features
+
+      - name: Clippy (all targets, all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Kernel throughput smoke (release)
+        run: cargo run --release -p littlebit-kernels --example throughput -- --quiet || true
+
+  python-oracle:
+    name: PyTorch oracle cross-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch numpy tokenizers safetensors --index-url https://download.pytorch.org/whl/cpu || \
+            python -m pip install torch numpy tokenizers safetensors
+
+      - name: Build the littlebit CLI
+        run: cargo build --release -p littlebit-cli
+
+      - name: Verify against PyTorch oracle (Llama-3 + Qwen3, Joint-ITQ init)
+        run: python3 scripts/verify_oracle.py

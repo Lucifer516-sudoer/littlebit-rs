@@ -243,6 +243,7 @@ fn gemv_via_backend(
 /// prepared layout, run the `pshufb` kernel; otherwise fall back to the
 /// portable FP32-LUT kernel (which also makes this the entire body on
 /// non-x86_64 hosts).
+#[allow(unused_variables)] // `lut_order`/`i8_buf`/`inv_buf` only used on x86_64
 #[allow(clippy::too_many_arguments)]
 fn gemv_avx2_or_fallback(
     rm: &BitMatrixView<'_>,

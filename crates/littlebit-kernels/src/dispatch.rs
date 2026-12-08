@@ -1,6 +1,7 @@
 //! Backend selection, runtime CPU feature detection, and the thread-pool
 //! re-export shared by all parallel kernels.
 
+#[cfg(target_arch = "x86_64")]
 use std::sync::OnceLock;
 
 // `Pool` itself lives in `littlebit-core` since Phase 3 so that
@@ -64,6 +65,7 @@ pub fn detect_backend() -> Backend {
     {
         return Backend::Lut4Neon;
     }
+    #[allow(unreachable_code)]
     Backend::Lut4Portable
 }
 

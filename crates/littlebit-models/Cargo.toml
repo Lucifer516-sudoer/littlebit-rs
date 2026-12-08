@@ -1,0 +1,20 @@
+[package]
+name = "littlebit-models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Transformer inference graphs (Llama-2/3, Qwen3 dense) with GQA + pre-allocated KV cache, on zero-copy LittleBit layers (Phase 3)"
+
+[dependencies]
+littlebit-core = { path = "../littlebit-core" }
+littlebit-kernels = { path = "../littlebit-kernels" }
+littlebit-format = { path = "../littlebit-format" }
+
+[features]
+default = ["mmap"]
+mmap = ["littlebit-format/mmap", "littlebit-core/mmap"]
+
+[dev-dependencies]
+littlebit-format = { path = "../littlebit-format", features = ["parallel"] }

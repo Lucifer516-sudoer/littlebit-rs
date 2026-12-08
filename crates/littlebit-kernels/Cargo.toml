@@ -1,0 +1,16 @@
+[package]
+name = "littlebit-kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Tiered binary GEMV/GEMM kernels: scalar oracle, portable FP32 LUT-4, AVX2 pshufb / NEON vqtbl INT8 LUT, LittleBit layer evaluation"
+
+[dependencies]
+littlebit-core = { path = "../littlebit-core" }
+rayon = { version = "1.10", optional = true }
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon", "littlebit-core/parallel"]

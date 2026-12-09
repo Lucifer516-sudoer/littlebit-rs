@@ -31,11 +31,20 @@
 //! `…{prefix}.{field}_{p}`, `…{prefix}.{p}.{field}` (numeric path selectors
 //! only after/suffixed to the field; `pri`/`res` names accepted anywhere
 //! adjacent), with `field ∈ {h, U_b, V_b, l_u, l_v, l, g}` — plus the
-//! `SamsungLabs/LittleBit` aliases **`U`/`V`** for the path-0 binary
-//! factors and **`U_R`/`V_R`** for the path-1 (residual) ones, which may be
-//! stored as `I32` tensors packing 32 sign bits per word LSB-first (see
-//! [`crate::safetensors::Safetensors::read_signs`]). The `.lbit` output
-//! always uses canonical `…{prefix}.{field}.{p}` names.
+//! real `SamsungLabs/LittleBit` names: **`U_packed`/`V_packed`** for the
+//! path-0 binary factors and **`U_R_packed`/`V_R_packed`** for the path-1
+//! (residual) ones — `I32`/`U32` tensors packing 32 sign bits per word
+//! LSB-first under the *real packer's polarity* (`bit == 1 → −1`), each
+//! shipped with a companion `U_shape`/`V_shape`/`U_R_shape`/`V_R_shape`
+//! `I64` tensor recording the exact **unpadded** `[rows, cols]` (e.g.
+//! `I32 [4096, 26]` + `[4096, 824]`); and the split scale vectors
+//! **`u1` → `h`** (BF16 `[1, d_out]`), **`u2` → `l_u`**, **`v1` → `l_v`**
+//! (BF16 `[1, r]`), **`v2` → `g`** (BF16 `[1, d_in]`), with `_R`-suffixed
+//! path-1 twins. The `*.U_shape` / `*.V_shape` / `*.U_R_shape` /
+//! `*.V_R_shape` companions and the `*._eff_bit_actual` /
+//! `*._eff_bit_target` / `*._split_dim_final` metadata buffers are
+//! **consumed (or dropped), never written** to the `.lbit`. The `.lbit`
+//! output always uses canonical `…{prefix}.{field}.{p}` names.
 //!
 //! Conversion memory: LittleBit factors are tiny by construction; every
 //! tensor is produced lazily at write time (mmap source → pack/quantize →
@@ -132,7 +141,9 @@ pub fn convert_checkpoint(
         .collect();
     let mut passthrough: Vec<String> = st
         .names()
-        .filter(|n| !consumed.contains(*n) && !n.starts_with("__"))
+        .filter(|n| {
+            !consumed.contains(*n) && !n.starts_with("__") && !is_aux_meta_tensor(n)
+        })
         .cloned()
         .collect();
 
@@ -277,15 +288,27 @@ fn sel_any(tok: &str) -> Option<usize> {
     sel_numeric(tok).or_else(|| sel_alpha(tok))
 }
 
-/// `SamsungLabs/LittleBit` alias names: the path-0 binary factors are named
-/// `U` / `V` and the path-1 (residual) factors `U_R` / `V_R`. These tokens
-/// are consumed exactly (no separate selector token follows them).
+/// `SamsungLabs/LittleBit` alias names. Path 0 binary factors: `U_packed` /
+/// `V_packed` (or the legacy bare `U` / `V`); path 1 (residual): `U_R_packed` /
+/// `V_R_packed` (or legacy `U_R` / `V_R`). Split scales: `u1` (U-side row
+/// scale, BF16 `[1, d_out]`), `u2` (U-side central, `[1, r]`), `v1` (V-side
+/// central, `[1, r]`), `v2` (V-side col scale, `[1, d_in]`) — plus the `_R`
+/// twins for path 1. These tokens are consumed exactly (no separate selector
+/// token follows them: the `_R` suffix IS the path selector).
 fn alias_field(tok: &str) -> Option<(&'static str, usize)> {
     match tok {
-        "U" => Some(("U_b", 0)),
-        "V" => Some(("V_b", 0)),
-        "U_R" => Some(("U_b", 1)),
-        "V_R" => Some(("V_b", 1)),
+        "U" | "U_packed" => Some(("U_b", 0)),
+        "V" | "V_packed" => Some(("V_b", 0)),
+        "U_R" | "U_R_packed" => Some(("U_b", 1)),
+        "V_R" | "V_R_packed" => Some(("V_b", 1)),
+        "u1" => Some(("h", 0)),
+        "u2" => Some(("l_u", 0)),
+        "v1" => Some(("l_v", 0)),
+        "v2" => Some(("g", 0)),
+        "u1_R" => Some(("h", 1)),
+        "u2_R" => Some(("l_u", 1)),
+        "v1_R" => Some(("l_v", 1)),
+        "v2_R" => Some(("g", 1)),
         _ => None,
     }
 }
@@ -352,6 +375,75 @@ fn discover_littlebit(
     Ok(out)
 }
 
+/// Auxiliary checkpoint-only metadata tensors, consumed for conversion
+/// bookkeeping (or pure junk) and **never written to the `.lbit`**: the
+/// companion `*_shape` tensors of packed binary factors, plus the
+/// `SamsungLabs/LittleBit` training metadata buffers
+/// (`_eff_bit_actual` / `_eff_bit_target` / `_split_dim_final`).
+fn is_aux_meta_tensor(name: &str) -> bool {
+    const AUX_TOKENS: &[&str] = &[
+        "U_shape",
+        "V_shape",
+        "U_R_shape",
+        "V_R_shape",
+        "_eff_bit_actual",
+        "_eff_bit_target",
+        "_split_dim_final",
+    ];
+    match name.split('.').next_back() {
+        Some(last) => AUX_TOKENS.contains(&last),
+        None => false,
+    }
+}
+
+/// Companion `*_shape` tensor name for a packed binary-factor source name:
+/// `…{alias}` → `…{stem}_shape`, where `stem` strips the `_packed` suffix
+/// (`U_packed` → `U_shape`, `U_R_packed` → `U_R_shape`, legacy `U` →
+/// `U_shape`). `None` when the final token is not a packed-factor alias.
+fn companion_shape_name(src: &str) -> Option<String> {
+    const FACTOR_ALIASES: &[&str] = &[
+        "U_packed", "V_packed", "U_R_packed", "V_R_packed", "U", "V", "U_R", "V_R",
+    ];
+    let alias = src.split('.').next_back()?;
+    if !FACTOR_ALIASES.contains(&alias) {
+        return None;
+    }
+    let stem = alias.strip_suffix("_packed").unwrap_or(alias);
+    let head = src.strip_suffix(alias).unwrap_or("");
+    Some(format!("{head}{stem}_shape"))
+}
+
+/// Read a binary factor (`U_b` / `V_b` source) as `(logical_shape, signs)`.
+///
+/// `I32`/`U32`-packed sources (real `SamsungLabs/LittleBit` checkpoints)
+/// consult the companion `*_shape` tensor when present: its exact unpadded
+/// `[rows, cols]` drives [`Safetensors::read_packed_signs_2d`], which trims
+/// the per-row tail padding bits — without it, fall back to the ×32
+/// heuristic of [`Safetensors::read_signs`] (which cannot trim). Unpacked
+/// sources (BOOL / integer / float signs) go through `read_signs` directly.
+fn factor_signs(st: &Safetensors, src: &str) -> Result<(Vec<u64>, Vec<i8>), LbitError> {
+    let dtype = st
+        .info(src)
+        .map(|t| t.dtype)
+        .ok_or_else(|| LbitError::Malformed(format!("no safetensor '{src}'")))?;
+    if matches!(dtype, SfDType::I32 | SfDType::U32) {
+        if let Some(comp) = companion_shape_name(src) {
+            if st.info(&comp).is_some() {
+                let dims = st.read_i64_vec(&comp)?;
+                if dims.len() != 2 || dims[0] <= 0 || dims[1] <= 0 {
+                    return Err(LbitError::Malformed(format!(
+                        "'{src}': companion '{comp}' must hold [rows, cols], got {dims:?}"
+                    )));
+                }
+                let (rows, cols) = (dims[0] as u64, dims[1] as u64);
+                let signs = st.read_packed_signs_2d(src, rows, cols)?;
+                return Ok((vec![rows, cols], signs));
+            }
+        }
+    }
+    st.read_signs(src)
+}
+
 // ---- per-layer resolution --------------------------------------------------
 
 /// Resolved shape/layout of one quantized projection.
@@ -391,7 +483,7 @@ fn build_layer_spec(
     let u0 = names
         .get(&("U_b".into(), 0))
         .ok_or_else(|| missing_field(prefix, "U_b", 0))?;
-    let (u_shape, _) = st.read_signs(u0)?;
+    let (u_shape, _) = factor_signs(st, u0)?;
     if u_shape.len() != 2 || u_shape[0] == 0 || u_shape[1] == 0 {
         return Err(LbitError::Malformed(format!(
             "{prefix}: U_b shape {u_shape:?} must be 2-D and non-degenerate"
@@ -403,7 +495,7 @@ fn build_layer_spec(
     let v0 = names
         .get(&("V_b".into(), 0))
         .ok_or_else(|| missing_field(prefix, "V_b", 0))?;
-    let (v_shape, _) = st.read_signs(v0)?;
+    let (v_shape, _) = factor_signs(st, v0)?;
     let d_in = v_dim(v_shape.clone(), r0)
         .map_err(|e| LbitError::Malformed(format!("{prefix}: {e}")))?;
 
@@ -414,7 +506,7 @@ fn build_layer_spec(
         let un = names
             .get(&("U_b".into(), p))
             .ok_or_else(|| missing_field(prefix, "U_b", p))?;
-        let (ush, _) = st.read_signs(un)?;
+        let (ush, _) = factor_signs(st, un)?;
         if ush.len() != 2 || ush[0] as usize != d_out {
             return Err(LbitError::Malformed(format!(
                 "{prefix}: U_b path {p} shape {ush:?} inconsistent with d_out {d_out}"
@@ -429,7 +521,7 @@ fn build_layer_spec(
         let vn = names
             .get(&("V_b".into(), p))
             .ok_or_else(|| missing_field(prefix, "V_b", p))?;
-        let (vsh, _) = st.read_signs(vn)?;
+        let (vsh, _) = factor_signs(st, vn)?;
         let v_d_in = v_dim(vsh, r)
             .map_err(|e| LbitError::Malformed(format!("{prefix}: path {p}: {e}")))?;
         if v_d_in != d_in {
@@ -581,7 +673,7 @@ fn l_tensor<'a>(st: &'a Safetensors, ls: &LayerSpec, p: usize) -> Result<TensorW
 
 fn u_tensor<'a>(st: &'a Safetensors, ls: &LayerSpec, p: usize) -> Result<TensorWrite<'a>, LbitError> {
     let src = ls.names[&("U_b".into(), p)].clone();
-    let (shape, signs) = st.read_signs(&src)?;
+    let (shape, signs) = factor_signs(st, &src)?;
     let (d_out, r) = (ls.d_out, ls.ranks[p]);
     if shape != vec![d_out as u64, r as u64] {
         return Err(LbitError::Malformed(format!(
@@ -602,7 +694,7 @@ fn u_tensor<'a>(st: &'a Safetensors, ls: &LayerSpec, p: usize) -> Result<TensorW
 
 fn v_tensor<'a>(st: &'a Safetensors, ls: &LayerSpec, p: usize) -> Result<TensorWrite<'a>, LbitError> {
     let src = ls.names[&("V_b".into(), p)].clone();
-    let (shape, signs) = st.read_signs(&src)?;
+    let (shape, signs) = factor_signs(st, &src)?;
     let (r, d_in) = (ls.ranks[p], ls.d_in);
     let d_in_padded = pad_to_64(d_in);
     let r_padded = pad_to_64(r);
@@ -1054,6 +1146,74 @@ mod tests {
         // "model.layers.0".
         let (p, f, pi) = parse_littlebit_name("model.layers.0.h").unwrap();
         assert_eq!((p.as_str(), f, pi), ("model.layers.0", "h", 0));
+    }
+
+    #[test]
+    fn samsunglabs_alias_resolution() {
+        // Real packed-factor + split-scale names.
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.U_packed").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "U_b", 0));
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.V_packed").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "V_b", 0));
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.U_R_packed").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "U_b", 1));
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.V_R_packed").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "V_b", 1));
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.u1").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "h", 0));
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.u2").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "l_u", 0));
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.v1").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "l_v", 0));
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.v2").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "g", 0));
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.u1_R").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "h", 1));
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.u2_R").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "l_u", 1));
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.v1_R").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "l_v", 1));
+        let (p, f, pi) = parse_littlebit_name("m.l0.q.v2_R").unwrap();
+        assert_eq!((p.as_str(), f, pi), ("m.l0.q", "g", 1));
+
+        // Companions and metadata buffers are NOT fields.
+        assert!(parse_littlebit_name("m.l0.q.U_shape").is_none());
+        assert!(parse_littlebit_name("m.l0.q.V_shape").is_none());
+        assert!(parse_littlebit_name("m.l0.q.U_R_shape").is_none());
+        assert!(parse_littlebit_name("m.l0.q.V_R_shape").is_none());
+        assert!(parse_littlebit_name("m.l0.q._eff_bit_actual").is_none());
+        assert!(parse_littlebit_name("m.l0.q._eff_bit_target").is_none());
+        assert!(parse_littlebit_name("m.l0.q._split_dim_final").is_none());
+
+        // Aux classification and companion-name derivation.
+        assert!(is_aux_meta_tensor("m.l0.q.U_shape"));
+        assert!(is_aux_meta_tensor("m.l0.q.V_R_shape"));
+        assert!(is_aux_meta_tensor("m.l0.q._eff_bit_actual"));
+        assert!(is_aux_meta_tensor("m.l0.q._eff_bit_target"));
+        assert!(is_aux_meta_tensor("m.l0.q._split_dim_final"));
+        assert!(!is_aux_meta_tensor("m.l0.q.U_packed"));
+        assert!(!is_aux_meta_tensor("m.l0.q.u1"));
+        assert!(!is_aux_meta_tensor("model.norm.weight"));
+        assert_eq!(
+            companion_shape_name("m.l0.q.U_packed").as_deref(),
+            Some("m.l0.q.U_shape")
+        );
+        assert_eq!(
+            companion_shape_name("m.l0.q.V_R_packed").as_deref(),
+            Some("m.l0.q.V_R_shape")
+        );
+        assert_eq!(
+            companion_shape_name("m.l0.q.U").as_deref(),
+            Some("m.l0.q.U_shape")
+        );
+        assert_eq!(
+            companion_shape_name("m.l0.q.V_R").as_deref(),
+            Some("m.l0.q.V_R_shape")
+        );
+        // Non-factor tensors have no companion.
+        assert_eq!(companion_shape_name("m.l0.q.U_b.0"), None);
+        assert_eq!(companion_shape_name("m.l0.q.u1"), None);
+        assert_eq!(companion_shape_name("m.l0.q.U_shape"), None);
     }
 
     #[test]

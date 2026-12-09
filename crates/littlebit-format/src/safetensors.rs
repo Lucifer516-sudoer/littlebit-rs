@@ -25,6 +25,11 @@ pub enum SfDType {
     F64,
     I16,
     I32,
+    /// Unsigned 32-bit — the packed-word storage real
+    /// `SamsungLabs/LittleBit` checkpoints ship (`U_packed` / `V_packed`).
+    U32,
+    I64,
+    U64,
 }
 
 impl std::fmt::Display for SfDType {
@@ -38,8 +43,8 @@ impl SfDType {
         match self {
             SfDType::Bool | SfDType::U8 | SfDType::I8 => 1,
             SfDType::F16 | SfDType::BF16 | SfDType::I16 => 2,
-            SfDType::F32 | SfDType::I32 => 4,
-            SfDType::F64 => 8,
+            SfDType::F32 | SfDType::I32 | SfDType::U32 => 4,
+            SfDType::F64 | SfDType::I64 | SfDType::U64 => 8,
         }
     }
 
@@ -54,6 +59,9 @@ impl SfDType {
             SfDType::F64 => "F64",
             SfDType::I16 => "I16",
             SfDType::I32 => "I32",
+            SfDType::U32 => "U32",
+            SfDType::I64 => "I64",
+            SfDType::U64 => "U64",
         }
     }
 
@@ -68,6 +76,9 @@ impl SfDType {
             "F64" => SfDType::F64,
             "I16" => SfDType::I16,
             "I32" => SfDType::I32,
+            "U32" => SfDType::U32,
+            "I64" => SfDType::I64,
+            "U64" => SfDType::U64,
             _ => return None,
         })
     }
@@ -80,8 +91,28 @@ pub struct SfTensor {
     pub shape: Vec<u64>,
     pub begin: u64,
     pub end: u64,
-    /// Index of the backing shard in `Safetensors::shards`.
+    /// Index of the backing shard in [`Safetensors::shards`].
     pub shard: usize,
+}
+
+/// Real `SamsungLabs/LittleBit` packed-bit → sign mapping: **`bit == 1 → −1`,
+/// `bit == 0 → +1`** — deliberately the OPPOSITE of the engine-internal
+/// `.lbit` convention (`littlebit_core::bitpacking::bit_to_sign_i8`, where
+/// bit 1 is +1).
+///
+/// Their reference `quantization/utils/binary_packer.py` is unambiguous:
+/// packing does `bits = ((1 - x) // 2)` (−1 → bit 1, +1 → bit 0, padding is
+/// +1 → bit 0) and unpacking returns `(1 − 2·bit)`. Every sign read out of
+/// an `I32`/`U32`-packed HF tensor must use THIS mapping; the converter then
+/// re-packs the signs into the engine convention for `.lbit` storage
+/// ("bridge, don't blend" the two conventions).
+#[inline]
+const fn packed_bit_to_sign_i8(bit: u8) -> i8 {
+    if bit & 1 == 1 {
+        -1
+    } else {
+        1
+    }
 }
 
 impl SfTensor {
@@ -309,16 +340,164 @@ impl Safetensors {
         }
     }
 
+    /// Read a tensor of integer dtype as `i64` values. `I64` / `U64` are
+    /// native; narrower integer dtypes are widened. Float dtypes are
+    /// rejected. The `*_shape` companions shipped by real
+    /// `SamsungLabs/LittleBit` checkpoints are `I64` `[rows, cols]` pairs —
+    /// the exact *unpadded* logical dimensions of the sibling `*_packed`
+    /// tensor.
+    pub fn read_i64_vec(&self, name: &str) -> Result<Vec<i64>, LbitError> {
+        let t = self.info(name).ok_or_else(|| {
+            LbitError::Malformed(format!("no safetensor '{name}'"))
+        })?;
+        let bytes = self.read_bytes(name)?;
+        let n = t.n_elems() as usize;
+        let mut v = Vec::with_capacity(n);
+        match t.dtype {
+            SfDType::I64 => {
+                for i in 0..n {
+                    let mut a = [0u8; 8];
+                    a.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+                    v.push(i64::from_le_bytes(a));
+                }
+            }
+            SfDType::U64 => {
+                for i in 0..n {
+                    let mut a = [0u8; 8];
+                    a.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+                    v.push(u64::from_le_bytes(a) as i64);
+                }
+            }
+            SfDType::I32 => {
+                for i in 0..n {
+                    let b = &bytes[i * 4..i * 4 + 4];
+                    v.push(i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64);
+                }
+            }
+            SfDType::U32 => {
+                for i in 0..n {
+                    let b = &bytes[i * 4..i * 4 + 4];
+                    v.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64);
+                }
+            }
+            SfDType::I16 => {
+                for i in 0..n {
+                    let b = &bytes[i * 2..i * 2 + 2];
+                    v.push(i16::from_le_bytes([b[0], b[1]]) as i64);
+                }
+            }
+            SfDType::U8 => {
+                for &b in &bytes[..n] {
+                    v.push(b as i64);
+                }
+            }
+            SfDType::I8 => {
+                for &b in &bytes[..n] {
+                    v.push(b as i8 as i64);
+                }
+            }
+            SfDType::Bool => {
+                for &b in &bytes[..n] {
+                    v.push((b != 0) as i64);
+                }
+            }
+            other => {
+                return Err(LbitError::Malformed(format!(
+                    "tensor '{name}': cannot read {other} as i64"
+                )))
+            }
+        }
+        Ok(v)
+    }
+
+    /// Unpack an `I32`/`U32`-packed 2-D binary matrix — the storage real
+    /// `SamsungLabs/LittleBit` checkpoints ship for `U_packed` / `V_packed` /
+    /// `U_R_packed` / `V_R_packed` — given the exact *unpadded* logical
+    /// dimensions `(rows, logical_cols)` from the companion `*_shape`
+    /// tensor (read via [`Self::read_i64_vec`]).
+    ///
+    /// Each row occupies `ceil(logical_cols / 32)` little-endian `i32` words
+    /// packed LSB-first: logical bit `k` of word `w` is
+    /// `(word >> (k & 31)) & 1`, mapped `1 → −1`, `0 → +1` — the *real*
+    /// packer's polarity ([`packed_bit_to_sign_i8`]). Bits of the final word
+    /// beyond `logical_cols` are padding and are **trimmed**, so the result
+    /// has exactly `rows × logical_cols` signs in row-major order.
+    pub fn read_packed_signs_2d(
+        &self,
+        name: &str,
+        rows: u64,
+        logical_cols: u64,
+    ) -> Result<Vec<i8>, LbitError> {
+        let t = self.info(name).ok_or_else(|| {
+            LbitError::Malformed(format!("no safetensor '{name}'"))
+        })?;
+        if !matches!(t.dtype, SfDType::I32 | SfDType::U32) {
+            return Err(LbitError::Malformed(format!(
+                "tensor '{name}': {} is not an I32/U32 packed sign tensor",
+                t.dtype
+            )));
+        }
+        if rows == 0 || logical_cols == 0 {
+            return Err(LbitError::Malformed(format!(
+                "tensor '{name}': degenerate unpacked shape ({rows}, {logical_cols})"
+            )));
+        }
+        let words_per_row = logical_cols.div_ceil(32);
+        let want_words = rows
+            .checked_mul(words_per_row)
+            .ok_or_else(|| LbitError::Malformed(format!(
+                "tensor '{name}': rows × words overflow ({rows} × {words_per_row})"
+            )))?;
+        // Stored layout must be the 2-D [rows, words_per_row] matrix (the
+        // shape the packer emits) or its flat 1-D equivalent.
+        match t.shape.as_slice() {
+            [r, w] if *r == rows && *w == words_per_row => {}
+            [n] if *n == want_words => {}
+            other => {
+                return Err(LbitError::Malformed(format!(
+                    "tensor '{name}': stored shape {other:?} does not match \
+                     [{rows}, {words_per_row}] words for logical ({rows}, {logical_cols})"
+                )))
+            }
+        }
+        let bytes = self.read_bytes(name)?;
+        let want_bytes = want_words as usize * 4;
+        if bytes.len() < want_bytes {
+            return Err(LbitError::Malformed(format!(
+                "tensor '{name}': {want_words} packed words need {want_bytes} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let mut signs = Vec::with_capacity((rows * logical_cols) as usize);
+        for row in 0..rows as usize {
+            for w in 0..words_per_row as usize {
+                let i = (row * words_per_row as usize + w) * 4;
+                let word = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+                for k in 0..32u32 {
+                    let col = w as u64 * 32 + k as u64;
+                    if col >= logical_cols {
+                        break; // trim tail padding bits
+                    }
+                    signs.push(packed_bit_to_sign_i8(((word >> k) & 1) as u8));
+                }
+            }
+        }
+        Ok(signs)
+    }
+
     /// Read a `{±1}` sign tensor (BOOL 0/1, integer, or float ±1 storage).
     /// Returns `(shape, signs)` with signs in stored (row-major) order.
     ///
-    /// `I32` tensors are interpreted as **bit-packed** storage: each `u32`
-    /// word packs 32 sign bits LSB-first (logical bit `k` of word `w` is
-    /// `(word >> k) & 1`, words in order along the last dimension) — the
-    /// layout real `SamsungLabs/LittleBit` checkpoints ship for `U` / `V` /
-    /// `U_R` / `V_R`. The returned shape is the *unpacked* logical shape:
-    /// the last dimension (the only one, for 1-D) is scaled × 32. Signs
-    /// follow the engine-wide mapping `bit == 1 → +1`, `bit == 0 → −1`.
+    /// `I32` (or `U32`) tensors are interpreted as **bit-packed** storage of
+    /// real `SamsungLabs/LittleBit` checkpoints: each `i32` word packs 32
+    /// sign bits LSB-first (logical bit `k` of word `w` is
+    /// `(word >> k) & 1`, words in order along the last dimension) with the
+    /// real packer's polarity `bit == 1 → −1`, `bit == 0 → +1`
+    /// ([`packed_bit_to_sign_i8`]). The returned shape is the *unpacked*
+    /// logical shape: the last dimension (the only one, for 1-D) is scaled ×32
+    /// — **without** companion `*_shape` information the trailing padding
+    /// bits cannot be trimmed, so callers with a companion tensor should
+    /// prefer [`Self::read_packed_signs_2d`].
     pub fn read_signs(&self, name: &str) -> Result<(Vec<u64>, Vec<i8>), LbitError> {
         let t = self.info(name).ok_or_else(|| {
             LbitError::Malformed(format!("no safetensor '{name}'"))
@@ -327,7 +506,7 @@ impl Safetensors {
         let n = t.n_elems() as usize;
         let mut signs = Vec::with_capacity(n);
         match t.dtype {
-            SfDType::I32 => {
+            SfDType::I32 | SfDType::U32 => {
                 const BITS_PER_WORD: usize = 32;
                 let want_bytes = n * 4;
                 if bytes.len() < want_bytes {
@@ -342,11 +521,10 @@ impl Safetensors {
                     let word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                     // LSB-first extraction — right shift only, the same
                     // sanctioned direction as every other unpacker in the
-                    // engine (guards issue #21).
+                    // engine (guards issue #21) — under the real packer's
+                    // polarity (bit 1 → −1).
                     for k in 0..BITS_PER_WORD {
-                        signs.push(littlebit_core::bitpacking::bit_to_sign_i8(
-                            ((word >> k) & 1) as u8,
-                        ));
+                        signs.push(packed_bit_to_sign_i8(((word >> k) & 1) as u8));
                     }
                 }
                 // Unpacked logical shape: last (or only) dim × 32.
@@ -542,5 +720,112 @@ mod tests {
         assert_eq!(st.read_bytes("a").unwrap(), &a[..]);
         assert_eq!(st.read_bytes("b").unwrap(), &b[..]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Real `SamsungLabs/LittleBit` packed-tensor reading: `read_i64_vec`
+    /// for the I64 `*_shape` companions and `read_packed_signs_2d` for the
+    /// I32/U32 word matrices — including tail-bit trimming and the real
+    /// packer's polarity (`1 → −1`, `0 → +1`).
+    #[test]
+    fn packed_signs_and_i64_companions() {
+        let path = tmpfile("packed.safetensors");
+        // 3 rows × 70 logical cols → ceil(70/32) = 3 words per row, and the
+        // final word holds only 70 − 64 = 6 logical bits (26 padding).
+        let rows = 3usize;
+        let cols = 70usize;
+        // Deterministic signs; the packed words deliberately carry garbage
+        // 1-bits in every tail position (the real packer pads +1 → bit 0, so
+        // real files have zeros there — this proves trimming does not rely
+        // on it).
+        let signs: Vec<i8> = (0..rows * cols)
+            .map(|i| if i % 3 == 0 { -1 } else { 1 })
+            .collect();
+        let mut words: Vec<u8> = Vec::new();
+        for row in 0..rows {
+            for w in 0..3usize {
+                let mut word = 0u32;
+                for k in 0..32u32 {
+                    let col = w * 32 + k as usize;
+                    if col < cols {
+                        // Real packer: −1 → bit 1, +1 → bit 0.
+                        if signs[row * cols + col] < 0 {
+                            word |= 1 << k;
+                        }
+                    } else {
+                        word |= 1 << k; // adversarial garbage tail bit
+                    }
+                }
+                words.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        // The exact same word matrix, stored a second time as U32.
+        let shape_i64: Vec<u8> = [rows as i64, cols as i64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let shape_i32: Vec<u8> = [rows as i32, cols as i32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        write_safetensors(
+            &path,
+            &[
+                (
+                    "factor.U_packed".into(),
+                    SfDType::I32,
+                    vec![rows as u64, 3],
+                    words.clone(),
+                ),
+                (
+                    "factor.U_packed_u32".into(),
+                    SfDType::U32,
+                    vec![rows as u64, 3],
+                    words.clone(),
+                ),
+                (
+                    "factor.U_shape".into(),
+                    SfDType::I64,
+                    vec![2],
+                    shape_i64.clone(),
+                ),
+                (
+                    "factor.U_shape_i32".into(),
+                    SfDType::I32,
+                    vec![2],
+                    shape_i32.clone(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let st = Safetensors::open_file(&path).unwrap();
+
+        // I64 companions.
+        assert_eq!(
+            st.read_i64_vec("factor.U_shape").unwrap(),
+            vec![rows as i64, cols as i64]
+        );
+        // Narrower integer companions widen identically.
+        assert_eq!(
+            st.read_i64_vec("factor.U_shape_i32").unwrap(),
+            vec![rows as i64, cols as i64]
+        );
+        // I32 packed words ARE integers: read_i64_vec must accept them.
+        assert!(st.read_i64_vec("factor.U_packed").is_ok());
+
+        // Exact-dims unpacking, both word dtypes, garbage tails trimmed.
+        for name in ["factor.U_packed", "factor.U_packed_u32"] {
+            let got = st.read_packed_signs_2d(name, rows as u64, cols as u64).unwrap();
+            assert_eq!(got, signs, "{name}: signs must match the real-polarity unpack");
+        }
+
+        // Stored-layout mismatches are rejected rather than mis-unpacked:
+        // 64 logical cols need 2 words/row, but the stored matrix has 3.
+        assert!(st.read_packed_signs_2d("factor.U_packed", 3, 64).is_err());
+        // 96 logical cols (3 full words/row) matches the stored layout.
+        assert!(st.read_packed_signs_2d("factor.U_packed", 3, 96).is_ok());
+        // A row-count mismatch is likewise rejected.
+        assert!(st.read_packed_signs_2d("factor.U_packed", 4, 70).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }

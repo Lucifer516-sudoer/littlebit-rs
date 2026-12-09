@@ -7,7 +7,9 @@
 
 use littlebit_core::bitmatrix::BitMatrix;
 use littlebit_core::bitpacking::pad_to_64;
-use littlebit_core::fp::{f16_bits_to_f32, f32_to_f16_bits};
+use littlebit_core::fp::{
+    bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits,
+};
 use littlebit_core::layer::{LittleBitLayerView, LittleBitPathView};
 use littlebit_core::scalevec::ScaleVecView;
 use littlebit_core::testutil::Rng;
@@ -1155,8 +1157,10 @@ fn converter_samsung_aliases_i32_packed_tiny_scales() {
             for w in 0..cols / 32 {
                 let mut word = 0u32;
                 for k in 0..32 {
-                    if signs[row * cols + w * 32 + k] > 0 {
-                        word |= 1u32 << k; // set LSB-first
+                    // Real packer polarity (binary_packer.py): −1 → bit 1,
+                    // +1 → bit 0, LSB-first.
+                    if signs[row * cols + w * 32 + k] < 0 {
+                        word |= 1u32 << k;
                     }
                 }
                 out.extend_from_slice(&word.to_le_bytes());
@@ -1387,4 +1391,331 @@ fn converter_samsung_aliases_i32_packed_tiny_scales() {
     eval_gemv(&owned_view, &x, &mut oo, &mut so, None, &opts);
     eval_gemv(&layer, &x, &mut om, &mut sm, None, &opts);
     assert_eq!(oo, om, "aliased I32 checkpoint must eval exactly");
+}
+
+/// The REAL `SamsungLabs/LittleBit` pushed-checkpoint layout, exactly as
+/// emitted by the reference repo's `pack_weights` + `binary_packer.py`:
+///
+/// * `U_packed` / `V_packed` (path 0) and `U_R_packed` / `V_R_packed`
+///   (path 1) as `I32` `[rows, ceil(cols/32)]` word matrices, packed
+///   LSB-first under the REAL packer polarity (−1 → bit 1, +1 → bit 0),
+///   each with an `I64` `[2]` companion `U_shape` / `V_shape` /
+///   `U_R_shape` / `V_R_shape` holding the exact **unpadded** dims;
+/// * split scales `u1` (h), `u2` (l_u), `v1` (l_v), `v2` (g) — and their
+///   `_R` path-1 twins — as BF16 `[1, N]` vectors;
+/// * BF16 `embed_tokens` / `lm_head` / RMSNorm weights (`--embed-q8`
+///   quantizes the BF16 embeddings to Q8_0);
+/// * `_eff_bit_actual` / `_eff_bit_target` / `_split_dim_final` metadata
+///   buffers, which must NOT reach the `.lbit`.
+///
+/// Ranks are deliberately NOT multiples of 32 (90 / 58) and `d_in = 200`
+/// leaves 8 tail bits per row, so the companion-shape trimming is load
+/// bearing; the fixture even writes garbage 1-bits into the tail positions
+/// (the real packer pads +1 → bit 0) to prove the trimmer ignores them.
+#[test]
+fn converter_samsunglabs_real_packed_layout() {
+    let dir = tmpdir("convert-samsung-real");
+    let mut rng = Rng::new(0x5A4E);
+    let prefix = "model.layers.0.self_attn.q_proj";
+    let (d_out, d_in) = (96usize, 200usize); // hidden = 200; ceil(200/32) = 7 words
+    let ranks = [90usize, 58usize]; // ceil(90/32)=3, ceil(58/32)=2 — both tailed
+
+    fn bf16_round(v: f32) -> f32 {
+        bf16_bits_to_f32(f32_to_bf16_bits(v))
+    }
+    fn bf16_le(vals: &[f32]) -> Vec<u8> {
+        vals.iter()
+            .map(|&v| f32_to_bf16_bits(v))
+            .flat_map(|b| b.to_le_bytes())
+            .collect()
+    }
+    fn i64_le(vals: &[i64]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    /// Pack EXACTLY like `binary_packer.py` (LSB-first, −1 → bit 1), with
+    /// adversarial garbage 1-bits in every tail position.
+    fn pack_words_real(signs: &[i8], rows: usize, logical_cols: usize) -> Vec<u8> {
+        assert_eq!(signs.len(), rows * logical_cols);
+        let words = logical_cols.div_ceil(32);
+        let mut out = Vec::with_capacity(rows * words * 4);
+        for row in 0..rows {
+            for w in 0..words {
+                let mut word = 0u32;
+                for k in 0..32u32 {
+                    let col = w * 32 + k as usize;
+                    if col < logical_cols {
+                        if signs[row * logical_cols + col] < 0 {
+                            word |= 1 << k; // real packer: −1 → bit 1
+                        }
+                    } else {
+                        word |= 1 << k; // garbage tail bit (real packer writes 0)
+                    }
+                }
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    // Source-of-truth factors per path: V stored (r, d_in) — the real
+    // create_param(split_dim, in_features) layout.
+    #[derive(Clone)]
+    struct RealPath {
+        u: Vec<i8>,       // U signs, (d_out, r)
+        v: Vec<i8>,      // V signs, stored (r, d_in)
+        u1: Vec<f32>,    // h, len d_out
+        u2: Vec<f32>,    // l_u, len r
+        v1: Vec<f32>,    // l_v, len r
+        v2: Vec<f32>,    // g, len d_in
+    }
+    let src_paths: Vec<RealPath> = (0..2)
+        .map(|p| {
+            let r = ranks[p];
+            RealPath {
+                u: (0..d_out * r).map(|_| rng.next_sign()).collect(),
+                v: (0..r * d_in).map(|_| rng.next_sign()).collect(),
+                u1: (0..d_out).map(|_| rng.next_f32_01() * 1.5 + 0.25).collect(),
+                u2: (0..r).map(|_| rng.next_f32_01() * 1e-5).collect(),
+                v1: (0..r).map(|_| rng.next_f32_01() * 1e-6).collect(),
+                v2: (0..d_in).map(|_| rng.next_f32_01() * 1.5 + 0.25).collect(),
+            }
+        })
+        .collect();
+
+    let mut tensors: Vec<(String, SfDType, Vec<u64>, Vec<u8>)> = Vec::new();
+    for (p, suffix) in [(0usize, ""), (1usize, "_R")] {
+        let rp = &src_paths[p];
+        let r = ranks[p];
+        tensors.push((
+            format!("{prefix}.U{suffix}_packed"),
+            SfDType::I32,
+            vec![d_out as u64, r.div_ceil(32) as u64],
+            pack_words_real(&rp.u, d_out, r),
+        ));
+        tensors.push((
+            format!("{prefix}.U{suffix}_shape"),
+            SfDType::I64,
+            vec![2],
+            i64_le(&[d_out as i64, r as i64]),
+        ));
+        tensors.push((
+            format!("{prefix}.V{suffix}_packed"),
+            SfDType::I32,
+            vec![r as u64, d_in.div_ceil(32) as u64],
+            pack_words_real(&rp.v, r, d_in),
+        ));
+        tensors.push((
+            format!("{prefix}.V{suffix}_shape"),
+            SfDType::I64,
+            vec![2],
+            i64_le(&[r as i64, d_in as i64]),
+        ));
+        // BF16 [1, N] split scales.
+        tensors.push((
+            format!("{prefix}.u1{suffix}"),
+            SfDType::BF16,
+            vec![1, d_out as u64],
+            bf16_le(&rp.u1),
+        ));
+        tensors.push((
+            format!("{prefix}.u2{suffix}"),
+            SfDType::BF16,
+            vec![1, r as u64],
+            bf16_le(&rp.u2),
+        ));
+        tensors.push((
+            format!("{prefix}.v1{suffix}"),
+            SfDType::BF16,
+            vec![1, r as u64],
+            bf16_le(&rp.v1),
+        ));
+        tensors.push((
+            format!("{prefix}.v2{suffix}"),
+            SfDType::BF16,
+            vec![1, d_in as u64],
+            bf16_le(&rp.v2),
+        ));
+    }
+
+    // Metadata buffers: consumed/dropped, never written to the .lbit.
+    tensors.push((format!("{prefix}._eff_bit_actual"), SfDType::F32, vec![1], f32_le(&[0.55])));
+    tensors.push((format!("{prefix}._eff_bit_target"), SfDType::F32, vec![1], f32_le(&[0.55])));
+    tensors.push((format!("{prefix}._split_dim_final"), SfDType::I64, vec![1], i64_le(&[90])));
+
+    // BF16 passthrough tensors: norm, embeddings, lm_head.
+    let norm: Vec<f32> = (0..d_in).map(|_| rng.next_f32_01() + 0.5).collect();
+    tensors.push((
+        "model.norm.weight".into(),
+        SfDType::BF16,
+        vec![d_in as u64],
+        bf16_le(&norm),
+    ));
+    let embed: Vec<f32> = (0..64 * d_in).map(|_| rng.next_f32() * 0.07).collect();
+    tensors.push((
+        "model.embed_tokens.weight".into(),
+        SfDType::BF16,
+        vec![64, d_in as u64],
+        bf16_le(&embed),
+    ));
+    let head: Vec<f32> = (0..64 * d_in).map(|_| rng.next_f32() * 0.07).collect();
+    tensors.push((
+        "lm_head.weight".into(),
+        SfDType::BF16,
+        vec![64, d_in as u64],
+        bf16_le(&head),
+    ));
+
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type": "qwen3",
+            "architectures": ["Qwen3ForCausalLM"],
+            "hidden_size": 200,
+            "num_hidden_layers": 1,
+            "intermediate_size": 320,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "vocab_size": 64,
+            "max_position_embeddings": 512,
+            "rope_theta": 1000000.0,
+            "rms_norm_eps": 1e-5,
+            "tie_word_embeddings": false
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("littlebit_config.json"),
+        r#"{"num_paths": 2, "path_names": ["pri", "res"]}"#,
+    )
+    .unwrap();
+    write_safetensors(&dir.join("model.safetensors"), &tensors).unwrap();
+
+    // Convert: BF16 embeddings → Q8_0.
+    let stats = convert_checkpoint(
+        &dir,
+        &dir.join("out.lbit"),
+        &ConvertOptions {
+            embed_q8: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stats.num_layers, 1);
+    assert_eq!(stats.num_paths, 2);
+    assert_eq!(stats.embed_dtype, DType::Q8_0);
+    // 1 projection × 2 paths × 5 tensors + norm + embed + lm_head — and
+    // NOT the 4 companions or 3 metadata buffers.
+    assert_eq!(stats.num_tensors, 2 * 5 + 3);
+
+    let f = LbitFile::open(&dir.join("out.lbit")).unwrap();
+    assert_eq!(f.meta().arch, "qwen3");
+
+    // (a) Companion / metadata tensors never reach the .lbit.
+    let names = f.tensor_names();
+    for n in names {
+        assert!(!n.contains("U_shape"), "companion leaked: {n}");
+        assert!(!n.contains("V_shape"), "companion leaked: {n}");
+        assert!(!n.contains("_eff_bit"), "metadata buffer leaked: {n}");
+        assert!(!n.contains("_split_dim"), "metadata buffer leaked: {n}");
+    }
+    assert!(names.contains(&format!("{prefix}.U_b.0")));
+    assert!(names.contains(&format!("{prefix}.V_b.1")));
+    assert!(names.contains(&"model.norm.weight".to_string()));
+
+    // (b) Exact dims from the I64 companions (ranks 90 / 58, d_in 200).
+    let layer = f.layer(prefix).unwrap();
+    assert_eq!(layer.d_out, d_out);
+    assert_eq!(layer.d_in, d_in);
+    assert_eq!(layer.num_paths(), 2);
+    assert_eq!(layer.paths[0].r, ranks[0]);
+    assert_eq!(layer.paths[1].r, ranks[1]);
+
+    // (c) Signs bit-exact for both paths — the polarity bridge (real packer
+    // −1→bit1 → engine bit1→+1) and the tail trimming are both exercised.
+    for (p, rp) in src_paths.iter().enumerate() {
+        let r = ranks[p];
+        for row in 0..d_out {
+            for k in 0..r {
+                let want = if rp.u[row * r + k] > 0 { 1.0 } else { -1.0 };
+                assert_eq!(
+                    layer.paths[p].u_b.sign_f32(row, k),
+                    want,
+                    "path {p} U row {row} bit {k}"
+                );
+            }
+        }
+        for k in 0..r {
+            for j in 0..d_in {
+                let want = if rp.v[k * d_in + j] > 0 { 1.0 } else { -1.0 };
+                assert_eq!(
+                    layer.paths[p].v_b_t.sign_f32(k, j),
+                    want,
+                    "path {p} V^T row {k} col {j}"
+                );
+            }
+        }
+
+        // (d) Scales: merged l = u2 ⊙ v1 exact F32 (subnormal territory);
+        // h / g = BF16-decoded then F16-stored.
+        let l = f.scale_vec(&format!("{prefix}.l.{p}")).unwrap();
+        assert_eq!(l.dtype(), DType::F32);
+        for k in 0..r {
+            let want = bf16_round(rp.u2[k]) * bf16_round(rp.v1[k]);
+            assert!(want > 0.0, "merged l[{k}] = {want} must be nonzero");
+            assert_eq!(l.get(k), want, "path {p} l[{k}] must be exact F32");
+        }
+        let h = f.scale_vec(&format!("{prefix}.h.{p}")).unwrap();
+        let g = f.scale_vec(&format!("{prefix}.g.{p}")).unwrap();
+        assert_eq!(h.dtype(), DType::F16);
+        assert_eq!(g.dtype(), DType::F16);
+        for (i, &x) in rp.u1.iter().enumerate() {
+            assert_eq!(h.get(i), f16_round(bf16_round(x)), "path {p} h[{i}]");
+        }
+        for (j, &x) in rp.v2.iter().enumerate() {
+            assert_eq!(g.get(j), f16_round(bf16_round(x)), "path {p} g[{j}]");
+        }
+    }
+
+    // (e) BF16 embeddings quantized to Q8_0 with the right geometry.
+    let q8e = f.q8_matrix("model.embed_tokens.weight").unwrap();
+    assert_eq!((q8e.rows(), q8e.cols()), (64, d_in as u64 as usize));
+    assert_eq!(f.meta().vocab_size, 64);
+
+    // (f) End-to-end eval parity against the dense reference built from the
+    // ORIGINAL source tensors (l exact, h/g BF16→F16 double-rounded).
+    let sy = SyntheticLayer {
+        prefix: prefix.to_string(),
+        d_in,
+        d_out,
+        paths: src_paths
+            .iter()
+            .map(|rp| Owned {
+                h: rp.u1.iter().map(|&x| bf16_round(x)).collect(),
+                u: rp.u.clone(),
+                l: rp
+                    .u2
+                    .iter()
+                    .zip(rp.v1.iter())
+                    .map(|(&a, &b)| bf16_round(a) * bf16_round(b))
+                    .collect(),
+                v: rp.v.clone(),
+                g: rp.v2.iter().map(|&x| bf16_round(x)).collect(),
+            })
+            .collect(),
+    };
+    let owned = MemLayer::new_exact_l(&sy);
+    let owned_view = owned.view();
+    let mut rng2 = Rng::new(0x1B17);
+    let x: Vec<f32> = (0..d_in).map(|_| rng2.next_f32()).collect();
+    let mut so = EvalScratch::new(&owned_view);
+    let mut sm = EvalScratch::new(&layer);
+    let mut oo = vec![0.0f32; d_out];
+    let mut om = vec![0.0f32; d_out];
+    let opts = EvalOpts {
+        backend: Backend::Lut4Portable,
+        pool: None,
+    };
+    eval_gemv(&owned_view, &x, &mut oo, &mut so, None, &opts);
+    eval_gemv(&layer, &x, &mut om, &mut sm, None, &opts);
+    assert_eq!(oo, om, "real-layout packed checkpoint must eval exactly");
 }
